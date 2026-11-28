@@ -293,6 +293,37 @@ export function numeroLeggibile(n: number): number {
   return Math.abs(n) >= 1000 ? Math.round(n * 100) / 100 : parseFloat(n.toPrecision(6));
 }
 
+/**
+ * Toglie i prefissi dai nomi degli elementi (<x:row> → <row>): i file esportati da alcuni gestionali
+ * e programmi li scrivono così. Gli attributi (r:id) restano com'erano.
+ */
+export const senzaPrefissi = (xml: string) => xml.replace(/<(\/?)[A-Za-z][\w.-]*:(?=[A-Za-z])/g, '<$1');
+
+/** Relazioni di una parte con il loro tipo (per trovare fogli, testi condivisi e stili ovunque siano). */
+function relazioniTipo(files: Record<string, Uint8Array>, part: string): { id: string; target: string; type: string }[] {
+  const dir = part.slice(0, part.lastIndexOf('/') + 1);
+  const xml = senzaPrefissi(xmlOf(files, `${dir}_rels/${part.slice(dir.length)}.rels`));
+  const out: { id: string; target: string; type: string }[] = [];
+  for (const m of xml.matchAll(/<Relationship\b([^>]*?)\/?>/g)) {
+    const id = m[1].match(/\bId="([^"]+)"/)?.[1];
+    const target = m[1].match(/\bTarget="([^"]+)"/)?.[1];
+    const type = m[1].match(/\bType="([^"]+)"/)?.[1] ?? '';
+    if (!id || !target || /TargetMode="External"/.test(m[1])) continue;
+    // percorso assoluto (/xl/…) o relativo alla parte
+    const parts = (target.startsWith('/') ? target.slice(1) : dir + target).split('/');
+    const norm: string[] = [];
+    for (const x of parts) { if (x === '..') norm.pop(); else if (x !== '.') norm.push(x); }
+    out.push({ id, target: norm.join('/'), type });
+  }
+  return out;
+}
+
+/** Date salvate come testo ISO (formato «strict»): "2026-11-21T00:00:00" → "21/11/2026". */
+function dataIso(v: string): string {
+  const m = v.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : v;
+}
+
 /** Colonna "AB" → 27 (da 1). */
 export function colNumber(letters: string): number {
   let n = 0;
@@ -307,17 +338,23 @@ const BUILTIN_PERCENT = new Set([9, 10]);
  * Date in formato gg/mm/aaaa, percentuali come "61.3%", importi in euro come "€ 1200" (dal formato delle celle).
  * I grafici del foglio arrivano con i dati salvati nel file; se mancano, letti dalle celle a cui rimandano.
  */
-export function readXlsx(bytes: Uint8Array): Sheet[] {
+export function readXlsx(bytes: Uint8Array, warn: (m: string) => void = () => {}): Sheet[] {
   const files = unzip(bytes);
-  const workbook = xmlOf(files, 'xl/workbook.xml');
-  if (!workbook) throw new Error('non è un file Excel (.xlsx)');
+  // il foglio di lavoro principale: indicato in _rels/.rels (di solito xl/workbook.xml)
+  const wbPath = relazioniTipo(files, '').find((r) => /\/officeDocument$/.test(r.type))?.target ?? 'xl/workbook.xml';
+  const workbook = senzaPrefissi(xmlOf(files, wbPath) || xmlOf(files, 'xl/workbook.xml'));
+  if (!/<workbook\b/.test(workbook)) throw new Error('non è un file Excel (.xlsx)');
+  const wbRels = relazioniTipo(files, files[wbPath] ? wbPath : 'xl/workbook.xml');
+  const trovaParte = (target: string) => [target, target.replace(/^\/+/, ''), `xl/${target.replace(/^\/?(xl\/)?/, '')}`].find((t) => files[t]) ?? '';
   const date1904 = /<workbookPr[^>]*date1904="(1|true)"/.test(workbook);
 
-  const shared = [...xmlOf(files, 'xl/sharedStrings.xml').matchAll(/<si>([\s\S]*?)<\/si>/g)].map((m) =>
+  const sharedPath = trovaParte(wbRels.find((r) => /\/sharedStrings$/.test(r.type))?.target ?? '') || 'xl/sharedStrings.xml';
+  const shared = [...senzaPrefissi(xmlOf(files, sharedPath)).matchAll(/<si\b[^>]*>([\s\S]*?)<\/si>/g)].map((m) =>
     [...m[1].replace(/<rPh[\s\S]*?<\/rPh>/g, '').matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g)].map((t) => decodeXml(t[1])).join('')
   );
 
-  const styles = xmlOf(files, 'xl/styles.xml');
+  const stylesPath = trovaParte(wbRels.find((r) => /\/styles$/.test(r.type))?.target ?? '') || 'xl/styles.xml';
+  const styles = senzaPrefissi(xmlOf(files, stylesPath));
   const customFormats = new Map<number, string>();
   for (const m of styles.matchAll(/<numFmt\s[^>]*numFmtId="(\d+)"[^>]*formatCode="([^"]*)"/g)) customFormats.set(+m[1], decodeXml(m[2]));
   const xfs = styles.match(/<cellXfs[^>]*>([\s\S]*?)<\/cellXfs>/)?.[1] ?? '';
@@ -331,30 +368,29 @@ export function readXlsx(bytes: Uint8Array): Sheet[] {
     return '' as const;
   });
 
-  const rels = new Map<string, string>();
-  // gli attributi possono comparire in qualsiasi ordine
-  for (const m of xmlOf(files, 'xl/_rels/workbook.xml.rels').matchAll(/<Relationship\b([^>]*)\/?>/g)) {
-    const id = m[1].match(/\bId="([^"]+)"/)?.[1];
-    const target = m[1].match(/\bTarget="([^"]+)"/)?.[1];
-    if (id && target) rels.set(id, target.replace(/^\/?(xl\/)?/, 'xl/'));
-  }
+  const rels = new Map(wbRels.map((r) => [r.id, trovaParte(r.target)]));
+  let formuleSenzaValore = 0;
 
   // prima tutte le celle di tutti i fogli (i grafici possono rimandare a fogli diversi), poi i grafici
   const fogli: { name: string; path: string; xml: string; rows: string[][]; righe: number[]; celle: Map<string, string> }[] = [];
-  for (const m of workbook.matchAll(/<sheet\b([^>]*)\/?>/g)) {
+  const elencoFogli = [...workbook.matchAll(/<sheet\b([^>]*?)\/?>/g)];
+  for (const [n, m] of elencoFogli.entries()) {
     const attrs = m[1];
     if (/state="(hidden|veryHidden)"/.test(attrs)) continue;
-    const name = decodeXml(attrs.match(/name="([^"]*)"/)?.[1] ?? '');
-    const rid = attrs.match(/r:id="([^"]+)"/)?.[1] ?? '';
-    const sheetPath = rels.get(rid) ?? '';
-    const xml = xmlOf(files, sheetPath);
+    const name = decodeXml(attrs.match(/\bname="([^"]*)"/)?.[1] ?? '');
+    // «r:id», ma alcuni programmi usano un altro prefisso («d3p1:id», «ns1:id»)
+    const rid = attrs.match(/\b[\w.-]+:id="([^"]+)"/)?.[1] ?? '';
+    const sheetPath = rels.get(rid) || trovaParte(`xl/worksheets/sheet${n + 1}.xml`);
+    const xml = senzaPrefissi(xmlOf(files, sheetPath));
     if (!xml) continue;
     const rows: string[][] = [];
     const righe: number[] = [];
     const celle = new Map<string, string>();
     let rowNum = 0;
-    for (const r of xml.matchAll(/<row\b([^>]*)>([\s\S]*?)<\/row>/g)) {
+    // righe vuote scritte come <row r="3"/>: non devono «mangiare» la riga successiva
+    for (const r of xml.matchAll(/<row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/row>)/g)) {
       rowNum = Number(r[1].match(/\br="(\d+)"/)?.[1] ?? rowNum + 1);
+      if (r[2] == null) continue;
       const vals: string[] = [];
       for (const c of r[2].matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
         const a = c[1];
@@ -364,12 +400,14 @@ export function readXlsx(bytes: Uint8Array): Sheet[] {
         const type = a.match(/t="([^"]+)"/)?.[1];
         const style = Number(a.match(/s="(\d+)"/)?.[1] ?? 0);
         const v = inner.match(/<v>([\s\S]*?)<\/v>/)?.[1];
+        if ((v == null || v === '') && /<f\b/.test(inner) && type !== 'inlineStr') formuleSenzaValore++;
         let out = '';
         if (type === 's') out = shared[Number(v)] ?? '';
         else if (type === 'inlineStr') out = [...inner.matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g)].map((t) => decodeXml(t[1])).join('');
         else if (type === 'str') out = decodeXml(v ?? '');
         else if (type === 'b') out = v === '1' ? 'VERO' : 'FALSO';
         else if (type === 'e') out = '';
+        else if (type === 'd') out = dataIso(v ?? '');
         else if (v != null && v !== '') {
           const num = Number(v);
           const f = formats[style];
@@ -404,14 +442,20 @@ export function readXlsx(bytes: Uint8Array): Sheet[] {
     return { valori, intestazione };
   };
 
-  return fogli.map((f) => {
+  const risultato = fogli.map((f) => {
     const grafici: Grafico[] = [];
     for (const [id, target] of relazioni(files, f.path)) {
-      if (!/drawings\/drawing\d+\.xml$/.test(target) || !f.xml.includes(`r:id="${id}"`)) continue;
+      if (!/drawings\/drawing\d+\.xml$/.test(target) || !f.xml.includes(`:id="${id}"`)) continue;
       grafici.push(...graficiDellaParte(files, target, `Foglio «${f.name}»`, risolvi));
     }
     return { name: f.name, rows: f.rows, righe: f.righe, ...(grafici.length ? { grafici } : {}) };
   }).filter((f) => f.rows.length || f.grafici);
+  if (formuleSenzaValore) {
+    warn(`${formuleSenzaValore} celle con formule non hanno il risultato salvato nel file (succede con i file creati da programmi o script): ` +
+      'apri il file con Excel, LibreOffice o Numbers, salvalo e caricalo di nuovo');
+  }
+  if (!elencoFogli.length) warn('nel file non è indicato nessun foglio: prova ad aprirlo e salvarlo di nuovo con Excel');
+  return risultato;
 }
 
 // ============================================================ testo, Markdown, PDF, HTML
@@ -682,7 +726,7 @@ export async function fileToRecords(
     case '.csv': return sheetsToRecords([{ name: '', rows: parseCsv(decodeText(bytes)) }], ctx);
     case '.xlsx':
     case '.xlsm': {
-      const sheets = readXlsx(bytes);
+      const sheets = readXlsx(bytes, ctx.warn);
       if (!sheets.length) ctx.warn('nessun foglio con dati trovato');
       return sheetsToRecords(sheets, ctx);
     }
